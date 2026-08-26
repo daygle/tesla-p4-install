@@ -122,6 +122,24 @@ show_plan() {
   warn "This is an upgrade test, not an isolated container test: it changes the host driver."
 }
 
+prepare_nouveau() {
+  if ! lsmod | awk '$1 == "nouveau" { found = 1 } END { exit !found }'; then
+    return 0
+  fi
+
+  warn "The Nouveau kernel driver is loaded and conflicts with NVIDIA's driver."
+  log "Writing the Nouveau blacklist for the next boot"
+  cat > /etc/modprobe.d/nvidia-installer-disable-nouveau.conf <<'EOF'
+# Managed by test-latest-compatible.sh for the NVIDIA Tesla P4 driver test.
+blacklist nouveau
+options nouveau modeset=0
+EOF
+
+  log "Rebuilding the initramfs"
+  update-initramfs -u
+  die "Nouveau has been disabled for the next boot. Reboot, then re-run: sudo $0 --install"
+}
+
 check_prerequisites() {
   local command_name
   for command_name in curl dkms gcc make; do
@@ -203,6 +221,7 @@ if [[ ${ASSUME_YES} -eq 0 ]]; then
 fi
 
 check_prerequisites
+prepare_nouveau
 
 workdir="$(mktemp -d)"
 trap 'rm -rf "${workdir}"' EXIT

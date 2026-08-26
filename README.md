@@ -122,7 +122,10 @@ and this project targets headless compute. The script requires Debian 13
 (trixie), amd64, a detected P4, matching kernel headers, DKMS, GCC, Make, and
 cURL. It checks the runfile's embedded archive integrity before installation,
 does not reboot automatically, and does not bypass Secure Boot signature
-checks. After installation, reboot and run `--verify`; that checks the active
+checks. If `nouveau` is currently loaded, the script writes a blacklist file,
+rebuilds the initramfs, and stops before downloading the driver; reboot, then
+run `--install` again. After the NVIDIA installation finishes, reboot once more
+and run `--verify`; that checks the active
 R580 driver and runs the CUDA sample from `verify.sh` when the toolkit and
 persistence daemon are already present. NVIDIA installs `nvidia-uninstall` for
 rollback; do not run the repository-based `uninstall.sh` expecting it to remove
