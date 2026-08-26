@@ -102,7 +102,9 @@ NVIDIA's R580 release notes explicitly list the Tesla P4 as a supported Pascal
 GPU. **R580 is the last compatible driver branch**, and NVIDIA currently lists
 `580.178.04` as its latest release. This script lets you inspect the host,
 preview the plan, or attempt a headless proprietary R580 installation from
-NVIDIA's official Debian repository:
+NVIDIA's official CUDA repository. Because NVIDIA's Debian 13 channel now
+contains only newer driver branches, the script uses the Debian 12 package
+channel as an experimental Debian 13 compatibility test:
 
 ```bash
 bash ./test-latest-compatible.sh                 # inspect the current host
@@ -116,8 +118,11 @@ only when you are prepared to test an alternate host driver. It deliberately
 uses the proprietary kernel module rather than `nvidia-open`, because the P4 is
 pre-Turing. The script requires Debian 13 (trixie), amd64, and a detected P4;
 remove the existing `pin.sh` configuration first with `sudo ./pin.sh --undo` if
-it is active. After installation, reboot and run `--verify`; that checks the
-active R580 driver and runs the CUDA sample from `verify.sh`.
+it is active. NVIDIA's R580 documentation validates Debian 12 rather than
+Debian 13, so success on trixie is empirical rather than an NVIDIA OS-support
+claim. After installation, reboot and run `--verify`; that checks the active
+R580 driver and runs the CUDA sample from `verify.sh` when the toolkit and
+persistence daemon are already present.
 
 ### `uninstall.sh`
 

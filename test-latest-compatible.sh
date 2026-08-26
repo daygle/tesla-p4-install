@@ -4,8 +4,10 @@
 # that officially supports the Tesla P4.
 #
 # NVIDIA's R580 branch is the last branch that lists the Tesla P4. This script
-# uses NVIDIA's Debian repository and the proprietary kernel module (not
-# nvidia-open, which is not appropriate for a Pascal GPU).
+# uses NVIDIA's Debian 12 package channel and the proprietary kernel module
+# (not nvidia-open, which is not appropriate for a Pascal GPU). NVIDIA's
+# Debian 13 channel no longer carries R580 packages; using the Debian 12
+# channel on Debian 13 is therefore an experimental compatibility test.
 #
 # Modes:
 #   ./test-latest-compatible.sh              # inspect hardware/current driver
@@ -19,7 +21,8 @@ set -euo pipefail
 
 DRIVER_BRANCH="580"
 LATEST_COMPATIBLE_RELEASE="580.178.04"
-CUDA_REPO_BASE="https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64"
+CUDA_REPO_DISTRO="debian12"
+CUDA_REPO_BASE="https://developer.download.nvidia.com/compute/cuda/repos/${CUDA_REPO_DISTRO}/x86_64"
 KEYRING_URL="${CUDA_REPO_BASE}/cuda-keyring_1.1-1_all.deb"
 MODE="check"
 ASSUME_YES=0
@@ -37,7 +40,7 @@ Modes:
   (default)   Check for a Tesla P4 and report the current driver
   --dry-run   Show the R580 plan without changing the system
   --install   Add NVIDIA's Debian repository and install the R580 headless driver
-  --verify    Verify that the active driver is R580 and run verify.sh's CUDA test
+  --verify    Verify the active R580 driver; run the full CUDA test when available
 
 Options:
   --yes       Skip the confirmation prompt for --install
@@ -118,6 +121,7 @@ show_plan() {
     "nvidia-kernel-dkms" \
     "nvidia-smi"
   info "Repository: ${CUDA_REPO_BASE}"
+  warn "The NVIDIA Debian 13 channel does not carry R${DRIVER_BRANCH}; this uses its Debian 12 package channel on Debian 13."
   warn "This is an upgrade test, not an isolated container test: it changes the host driver."
   warn "The NVIDIA repository may also change the CUDA/NVIDIA package family."
 }
@@ -156,11 +160,13 @@ verify_active() {
   grep -qi "Tesla P4" <<<"${gpu_info}" || die "active GPU is not a Tesla P4"
   log "Tesla P4 is operating with NVIDIA driver ${driver_version}"
 
-  if [[ -x "${SCRIPT_DIR}/verify.sh" ]]; then
+  if [[ -x "${SCRIPT_DIR}/verify.sh" ]] && command -v nvcc >/dev/null 2>&1 \
+      && systemctl list-unit-files nvidia-persistenced.service >/dev/null 2>&1; then
     log "Running the existing CUDA verification (Docker check skipped)"
     bash "${SCRIPT_DIR}/verify.sh" --skip-docker
   else
-    warn "verify.sh was not found; skipping the CUDA sample"
+    info "Driver verification passed; full CUDA/persistence verification was skipped"
+    info "Install the CUDA toolkit and nvidia-persistenced separately if that test is required"
   fi
 }
 
