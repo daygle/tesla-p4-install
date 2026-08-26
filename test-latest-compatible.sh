@@ -4,10 +4,10 @@
 # that officially supports the Tesla P4.
 #
 # NVIDIA's R580 branch is the last branch that lists the Tesla P4. This script
-# uses NVIDIA's Debian 12 package channel and the proprietary kernel module
-# (not nvidia-open, which is not appropriate for a Pascal GPU). NVIDIA's
-# Debian 13 channel no longer carries R580 packages; using the Debian 12
-# channel on Debian 13 is therefore an experimental compatibility test.
+# uses NVIDIA's exact 580.178.04 Linux runfile and its proprietary kernel module
+# (not nvidia-open, which is not appropriate for a Pascal GPU). NVIDIA's R580
+# documentation validates Debian 12 rather than Debian 13, so this remains an
+# experimental Debian 13 compatibility test.
 #
 # Modes:
 #   ./test-latest-compatible.sh              # inspect hardware/current driver
@@ -15,15 +15,14 @@
 #   sudo ./test-latest-compatible.sh --install
 #   sudo ./test-latest-compatible.sh --verify # verify R580 after reboot
 #
-# --install changes apt sources and installs packages, but never reboots
+# --install downloads and runs NVIDIA's installer, but never reboots
 # automatically. Reboot before running --verify.
 set -euo pipefail
 
 DRIVER_BRANCH="580"
 LATEST_COMPATIBLE_RELEASE="580.178.04"
-CUDA_REPO_DISTRO="debian12"
-CUDA_REPO_BASE="https://developer.download.nvidia.com/compute/cuda/repos/${CUDA_REPO_DISTRO}/x86_64"
-KEYRING_URL="${CUDA_REPO_BASE}/cuda-keyring_1.1-1_all.deb"
+DRIVER_RUNFILE="NVIDIA-Linux-x86_64-${LATEST_COMPATIBLE_RELEASE}.run"
+DRIVER_URL="https://us.download.nvidia.com/tesla/${LATEST_COMPATIBLE_RELEASE}/${DRIVER_RUNFILE}"
 MODE="check"
 ASSUME_YES=0
 
@@ -39,7 +38,7 @@ Usage: $0 [--dry-run|--install|--verify] [--yes]
 Modes:
   (default)   Check for a Tesla P4 and report the current driver
   --dry-run   Show the R580 plan without changing the system
-  --install   Add NVIDIA's Debian repository and install the R580 headless driver
+  --install   Download and run NVIDIA's exact R580 headless installer
   --verify    Verify the active R580 driver; run the full CUDA test when available
 
 Options:
@@ -114,34 +113,29 @@ show_plan() {
   echo
   info "R${DRIVER_BRANCH} is the newest NVIDIA branch that officially supports the Tesla P4."
   info "NVIDIA currently lists ${LATEST_COMPATIBLE_RELEASE} as the latest R${DRIVER_BRANCH} release."
-  info "The planned proprietary, headless package set is:"
+  info "The planned proprietary, headless installer is:"
   printf '  %s\n' \
-    "nvidia-driver-pinning-${DRIVER_BRANCH}" \
-    "nvidia-driver-cuda" \
-    "nvidia-kernel-dkms" \
-    "nvidia-smi"
-  info "Repository: ${CUDA_REPO_BASE}"
-  warn "The NVIDIA Debian 13 channel does not carry R${DRIVER_BRANCH}; this uses its Debian 12 package channel on Debian 13."
+    "${DRIVER_RUNFILE}" \
+    "--silent --dkms --no-opengl-files"
+  info "Download: ${DRIVER_URL}"
+  warn "NVIDIA validates this runfile on Debian 12, not Debian 13; success on trixie is empirical."
   warn "This is an upgrade test, not an isolated container test: it changes the host driver."
-  warn "The NVIDIA repository may also change the CUDA/NVIDIA package family."
 }
 
-candidate_version() {
-  local package="$1"
-  apt-cache policy "${package}" 2>/dev/null \
-    | awk '/^[[:space:]]*Candidate:/ { print $2; exit }'
-}
-
-check_candidates() {
-  local package candidate
-  for package in nvidia-driver-cuda nvidia-kernel-dkms nvidia-smi; do
-    candidate="$(candidate_version "${package}")"
-    if [[ -z "${candidate}" || "${candidate}" == "(none)" ]]; then
-      warn "${package}: no candidate in the currently configured repositories"
-    else
-      printf '  %-24s %s\n' "${package}" "${candidate}"
-    fi
+check_prerequisites() {
+  local command_name
+  for command_name in curl dkms gcc make; do
+    command -v "${command_name}" >/dev/null 2>&1 || \
+      die "${command_name} is required by the NVIDIA runfile installer"
   done
+
+  [[ -e "/lib/modules/$(uname -r)/build" ]] || \
+    die "kernel headers for $(uname -r) are required; install linux-headers-$(uname -r) first"
+
+  if command -v mokutil >/dev/null 2>&1 && \
+      mokutil --sb-state 2>/dev/null | grep -qi 'enabled'; then
+    warn "Secure Boot is enabled; the runfile may need a trusted module-signing key before the driver can load."
+  fi
 }
 
 verify_active() {
@@ -190,9 +184,8 @@ fi
 
 if [[ "${MODE}" == "check" ]]; then
   echo
-  info "R${DRIVER_BRANCH} package candidates in the current apt configuration:"
-  check_candidates
-  info "Use --install to add NVIDIA's repository and attempt the latest available R${DRIVER_BRANCH} release."
+  info "The exact NVIDIA runfile target is ${LATEST_COMPATIBLE_RELEASE}."
+  info "Use --install to download, integrity-check, and run it."
   exit 0
 fi
 
@@ -209,39 +202,25 @@ if [[ ${ASSUME_YES} -eq 0 ]]; then
   [[ "${answer}" =~ ^[Yy]$ ]] || die "aborted"
 fi
 
+check_prerequisites
+
 workdir="$(mktemp -d)"
 trap 'rm -rf "${workdir}"' EXIT
+runfile="${workdir}/${DRIVER_RUNFILE}"
 
-log "Installing NVIDIA's CUDA repository keyring"
-command -v curl >/dev/null 2>&1 || die "curl is required to download the NVIDIA repository keyring"
-curl -fsSL -o "${workdir}/cuda-keyring.deb" "${KEYRING_URL}"
-dpkg -i "${workdir}/cuda-keyring.deb"
+log "Downloading NVIDIA's exact ${LATEST_COMPATIBLE_RELEASE} runfile"
+curl -fL --retry 3 -o "${runfile}" "${DRIVER_URL}"
 
-log "Refreshing package lists"
-apt-get update
+log "Checking runfile integrity"
+sh "${runfile}" --check
 
-log "Pinning the NVIDIA package family to R${DRIVER_BRANCH}"
-DEBIAN_FRONTEND=noninteractive apt-get install -y "nvidia-driver-pinning-${DRIVER_BRANCH}"
-
-log "R${DRIVER_BRANCH} candidates after pinning:"
-check_candidates
-
-for package in nvidia-driver-cuda nvidia-kernel-dkms nvidia-smi; do
-  candidate="$(candidate_version "${package}")"
-  [[ "${candidate}" == ${DRIVER_BRANCH}.* ]] || \
-    die "${package} does not resolve to R${DRIVER_BRANCH} (candidate: ${candidate:-none})"
-done
-
-log "Installing the proprietary R${DRIVER_BRANCH} headless driver"
-DEBIAN_FRONTEND=noninteractive apt-get install -y \
-  nvidia-driver-cuda \
-  nvidia-kernel-dkms \
-  nvidia-smi
+log "Installing the proprietary R${DRIVER_BRANCH} headless driver with DKMS"
+sh "${runfile}" --silent --dkms --no-opengl-files
 
 echo
-log "R${DRIVER_BRANCH} packages installed. The selected candidate was the latest available R${DRIVER_BRANCH} release."
+log "R${DRIVER_BRANCH} ${LATEST_COMPATIBLE_RELEASE} installer completed."
 log "A reboot is required before testing the new kernel module."
 printf '  %s\n' \
   "1. Reboot the host" \
   "2. Run: sudo $0 --verify" \
-  "3. If verification passes, run: ./verify.sh --skip-docker"
+  "3. To remove this runfile installation later: sudo nvidia-uninstall"

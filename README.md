@@ -101,10 +101,12 @@ Runs an end-to-end check of the whole setup:
 NVIDIA's R580 release notes explicitly list the Tesla P4 as a supported Pascal
 GPU. **R580 is the last compatible driver branch**, and NVIDIA currently lists
 `580.178.04` as its latest release. This script lets you inspect the host,
-preview the plan, or attempt a headless proprietary R580 installation from
-NVIDIA's official CUDA repository. Because NVIDIA's Debian 13 channel now
-contains only newer driver branches, the script uses the Debian 12 package
-channel as an experimental Debian 13 compatibility test:
+preview the plan, or attempt a headless proprietary R580 installation using
+NVIDIA's exact official runfile:
+`NVIDIA-Linux-x86_64-580.178.04.run`. NVIDIA's R580 documentation validates
+Debian 12 rather than Debian 13, so this remains an experimental Debian 13
+compatibility test. Using the direct runfile also avoids the rolling CUDA
+repository's SHA-1 key binding, which newer Debian `apt`/`sqv` versions reject:
 
 ```bash
 bash ./test-latest-compatible.sh                 # inspect the current host
@@ -113,16 +115,18 @@ sudo bash ./test-latest-compatible.sh --install  # install R580; never reboots
 sudo bash ./test-latest-compatible.sh --verify   # run after reboot
 ```
 
-The install mode changes apt sources and the NVIDIA package family, so use it
-only when you are prepared to test an alternate host driver. It deliberately
-uses the proprietary kernel module rather than `nvidia-open`, because the P4 is
-pre-Turing. The script requires Debian 13 (trixie), amd64, and a detected P4;
-remove the existing `pin.sh` configuration first with `sudo ./pin.sh --undo` if
-it is active. NVIDIA's R580 documentation validates Debian 12 rather than
-Debian 13, so success on trixie is empirical rather than an NVIDIA OS-support
-claim. After installation, reboot and run `--verify`; that checks the active
+The install mode changes the host driver, so use it only when you are
+prepared to test an alternate installation. It uses NVIDIA's proprietary
+kernel module with DKMS and `--no-opengl-files`, because the P4 is pre-Turing
+and this project targets headless compute. The script requires Debian 13
+(trixie), amd64, a detected P4, matching kernel headers, DKMS, GCC, Make, and
+cURL. It checks the runfile's embedded archive integrity before installation,
+does not reboot automatically, and does not bypass Secure Boot signature
+checks. After installation, reboot and run `--verify`; that checks the active
 R580 driver and runs the CUDA sample from `verify.sh` when the toolkit and
-persistence daemon are already present.
+persistence daemon are already present. NVIDIA installs `nvidia-uninstall` for
+rollback; do not run the repository-based `uninstall.sh` expecting it to remove
+this runfile installation.
 
 ### `uninstall.sh`
 
