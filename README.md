@@ -17,10 +17,11 @@ Debian 13 happens to ship a combination that still supports it:
 | CUDA toolkit         | `nvidia-cuda-toolkit`        | 12.4.1 (CUDA 12.4) |
 | Persistence daemon   | `nvidia-persistenced`        | 550.163.01         |
 
-NVIDIA's newer `r595+` drivers dropped Pascal, and CUDA 13.0 dropped all
-pre-Turing GPUs — so Debian's CUDA 12.4 / driver 550 pairing is the last
-"everything works from apt" setup for this card. No version pinning is
-required; a plain `apt install` picks the right versions.
+NVIDIA's R590+ drivers no longer list the Tesla P4, while R580 is the last
+compatible branch. CUDA 13.0 also dropped pre-Turing offline compilation, so
+Debian's CUDA 12.4 / driver 550 pairing remains the supported default in this
+repository. No version pinning is required for a fresh Debian 13 install; a
+plain `apt install` picks the Debian-supported versions.
 
 ## Requirements
 
@@ -94,6 +95,29 @@ Runs an end-to-end check of the whole setup:
 ./verify.sh --skip-docker      # skip the image pull
 ./verify.sh --skip-cuda        # skip the compile/run sample
 ```
+
+### `test-latest-compatible.sh` (optional R580 experiment)
+
+NVIDIA's R580 release notes explicitly list the Tesla P4 as a supported Pascal
+GPU. **R580 is the last compatible driver branch**, and NVIDIA currently lists
+`580.178.04` as its latest release. This script lets you inspect the host,
+preview the plan, or attempt a headless proprietary R580 installation from
+NVIDIA's official Debian repository:
+
+```bash
+bash ./test-latest-compatible.sh                 # inspect the current host
+bash ./test-latest-compatible.sh --dry-run        # show the planned test
+sudo bash ./test-latest-compatible.sh --install  # install R580; never reboots
+sudo bash ./test-latest-compatible.sh --verify   # run after reboot
+```
+
+The install mode changes apt sources and the NVIDIA package family, so use it
+only when you are prepared to test an alternate host driver. It deliberately
+uses the proprietary kernel module rather than `nvidia-open`, because the P4 is
+pre-Turing. The script requires Debian 13 (trixie), amd64, and a detected P4;
+remove the existing `pin.sh` configuration first with `sudo ./pin.sh --undo` if
+it is active. After installation, reboot and run `--verify`; that checks the
+active R580 driver and runs the CUDA sample from `verify.sh`.
 
 ### `uninstall.sh`
 
