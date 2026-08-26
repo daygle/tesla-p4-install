@@ -1,349 +1,240 @@
 #!/usr/bin/env bash
 #
-# install.sh — Install and configure an NVIDIA Tesla P4 on a vanilla
-# Debian 13 (trixie) server.
+# install.sh — install and verify the newest NVIDIA driver branch that officially
+# supports the Tesla P4.
 #
-# The Tesla P4 is a Pascal GPU (compute capability 6.1). Debian 13 ships the
-# NVIDIA 550 driver and the CUDA 12.4 toolkit, both of which still support
-# Pascal (CUDA 13 dropped pre-Turing GPUs), so everything comes straight from
-# Debian's own repositories — no NVIDIA .run installer and no third-party repo.
+# NVIDIA's R580 branch is the last branch that lists the Tesla P4. This script
+# installs NVIDIA's exact 580.178.04 Linux runfile and its proprietary kernel
+# module (not nvidia-open, which is not appropriate for a Pascal GPU). NVIDIA's
+# R580 documentation validates Debian 12 rather than Debian 13, so this is an
+# experimentally verified Debian 13 setup.
 #
-# What this script does:
-#   1. Preflight: verifies the Tesla P4 is present, warns about Secure Boot,
-#      and confirms kernel headers are installable for the running kernel
-#   2. Enables the contrib / non-free / non-free-firmware apt components
-#   3. Installs the NVIDIA driver, CUDA toolkit, and the persistence daemon
-#   4. Starts the persistence daemon (keeps the GPU initialized)
-#   5. Loads the kernel module and verifies the card is visible
+# Usage:
+#   sudo ./install.sh              # install R580.178.04
+#   sudo ./install.sh --dry-run    # show the install plan
+#   sudo ./install.sh --verify     # verify R580 after reboot
 #
-# Usage:  sudo ./install.sh [--force] [--dry-run]
-#
-#   --force    skip the GPU-presence and kernel-header preflight checks, e.g.
-#              to pre-stage the packages on a host before the card is installed
-#   --dry-run  print the source edits and package plan without changing anything
-#
-# A reboot is recommended after the first run.
+# --install downloads and runs NVIDIA's installer, but never reboots
+# automatically. Reboot before running --verify.
 set -euo pipefail
 
-log()  { printf '\033[1;32m[install]\033[0m %s\n' "$*"; }
-warn() { printf '\033[1;33m[warning]\033[0m %s\n' "$*" >&2; }
-die()  { printf '\033[1;31m[error]\033[0m %s\n' "$*" >&2; exit 1; }
+DRIVER_BRANCH="580"
+LATEST_COMPATIBLE_RELEASE="580.178.04"
+DRIVER_RUNFILE="NVIDIA-Linux-x86_64-${LATEST_COMPATIBLE_RELEASE}.run"
+DRIVER_URL="https://us.download.nvidia.com/tesla/${LATEST_COMPATIBLE_RELEASE}/${DRIVER_RUNFILE}"
+MODE="install"
+ASSUME_YES=0
 
-FORCE=0
-DRY_RUN=0
+log()  { printf '\033[1;32m[install]\033[0m %s\n' "$*"; }
+info() { printf '\033[1;34m[install]\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m[install]\033[0m %s\n' "$*" >&2; }
+die()  { printf '\033[1;31m[install]\033[0m %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  cat <<EOF
+Usage: $0 [--dry-run|--install|--verify] [--yes]
+
+Modes:
+  (default)   Install NVIDIA R580.178.04 for the Tesla P4
+  --dry-run   Show the R580 plan without changing the system
+  --install   Install NVIDIA's exact R580 headless driver
+  --verify    Verify the active R580 driver after reboot
+
+Options:
+  --yes       Skip the confirmation prompt for --install
+EOF
+}
+
 for arg in "$@"; do
   case "$arg" in
-    -f|--force) FORCE=1 ;;
-    --dry-run) DRY_RUN=1 ;;
-    -h|--help)
-      echo "Usage: $0 [--force] [--dry-run]"
-      echo "  --force    skip the GPU-presence and kernel-header preflight checks"
-      echo "  --dry-run  print the source edits and package plan without changing the system"
-      exit 0
-      ;;
+    --dry-run) MODE="dry-run" ;;
+    --install) MODE="install" ;;
+    --verify) MODE="verify" ;;
+    --yes) ASSUME_YES=1 ;;
+    -h|--help) usage; exit 0 ;;
     *) die "unknown argument: $arg (try --help)" ;;
   esac
 done
 
-# Detects the Tesla P4 (PCI 10de:1bb3) using lspci, or sysfs when pciutils is
-# not installed. Dies when no NVIDIA GPU is present; warns if a different
-# NVIDIA GPU is present.
-preflight_gpu() {
-  if command -v lspci >/dev/null 2>&1; then
-    local p4 any
-    p4="$(lspci -d 10de:1bb3 2>/dev/null || true)"
-    any="$(lspci -d 10de: 2>/dev/null || true)"
-    if [[ -n "${p4}" ]]; then
-      log "Tesla P4 detected:"
-      printf '%s\n' "${p4}"
-    elif [[ -n "${any}" ]]; then
-      warn "No Tesla P4 found, but another NVIDIA GPU is present:"
-      printf '%s\n' "${any}"
-      warn "Continuing anyway (this script is tuned for the P4)."
-    else
-      die "No NVIDIA GPU detected. Verify the Tesla P4 is seated and powered, then re-run."
-    fi
-  else
-    local found=0 d
-    for d in /sys/bus/pci/devices/*/; do
-      if [[ "$(cat "${d}vendor" 2>/dev/null)" == "0x10de" && "$(cat "${d}device" 2>/dev/null)" == "0x1bb3" ]]; then
-        found=1
-        break
-      fi
-    done
-    if [[ $found -eq 1 ]]; then
-      log "Tesla P4 detected (via sysfs)"
-    else
-      die "No Tesla P4 detected (and lspci is unavailable). Verify the card, then re-run."
-    fi
-  fi
-}
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
-# Warns (does not abort) when UEFI Secure Boot is enabled, because the
-# DKMS-built nvidia module is unsigned and will not load without signing.
-preflight_secure_boot() {
-  local enabled=0
-  if command -v mokutil >/dev/null 2>&1; then
-    mokutil --sb-state 2>/dev/null | grep -qi 'enabled' && enabled=1
-  else
-    local sb="/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
-    if [[ -r "${sb}" ]] && [[ "$(tail -c 1 "${sb}" 2>/dev/null | od -An -t u1 | tr -d ' ')" == "1" ]]; then
-      enabled=1
-    fi
-  fi
-  if [[ $enabled -eq 1 ]]; then
-    warn "Secure Boot appears to be enabled. The DKMS-built nvidia module is unsigned and may not load."
-    warn "  Either disable Secure Boot in firmware, or sign the module with your MOK key."
-  else
-    log "Secure Boot: not detected as enabled"
-  fi
-}
-
-# ---------------------------------------------------------------------------
-# Guardrails
-# ---------------------------------------------------------------------------
-if [[ ${EUID} -ne 0 ]]; then
-  die "this script must run as root (try: sudo ./install.sh)"
-fi
-
-if [[ -r /etc/os-release ]]; then
+check_platform() {
+  [[ -r /etc/os-release ]] || die "cannot identify the operating system"
   # shellcheck disable=SC1091
   . /etc/os-release
-  if [[ ${ID:-} != "debian" ]]; then
-    warn "expected Debian, detected ID=${ID:-unknown}; continuing anyway"
+
+  if [[ ${ID:-} != "debian" || ${VERSION_CODENAME:-} != "trixie" ]]; then
+    die "this installer targets Debian 13 (trixie); detected ${ID:-unknown} ${VERSION_CODENAME:-unknown}"
   fi
-  if [[ ${VERSION_CODENAME:-} != "trixie" ]]; then
-    warn "expected Debian 13 (trixie), detected ${VERSION_CODENAME:-unknown}; continuing anyway"
-  fi
-fi
-
-# ---------------------------------------------------------------------------
-# Preflight: hardware and firmware checks
-# ---------------------------------------------------------------------------
-if [[ $DRY_RUN -eq 1 || $FORCE -eq 1 ]]; then
-  warn "skipping the GPU presence check (--dry-run or --force)"
-else
-  log "Preflight: checking for the Tesla P4"
-  preflight_gpu
-fi
-
-log "Preflight: checking Secure Boot"
-preflight_secure_boot
-
-# ---------------------------------------------------------------------------
-# Enable apt components
-#
-# A default Debian 13 install only enables "main" and "non-free-firmware".
-# The NVIDIA packages are spread across contrib (nvidia-persistenced) and
-# non-free (nvidia-driver, nvidia-cuda-toolkit), so we add those components to
-# any existing sources without disturbing what is already configured.
-# ---------------------------------------------------------------------------
-REQUIRED_COMPONENTS="contrib non-free non-free-firmware"
-
-# Appends any missing component to every line matching $2 in file $1.
-add_missing_components() {
-  local file="$1" line_pattern="$2"
-  awk -v needed="${REQUIRED_COMPONENTS}" -v pat="${line_pattern}" '
-    $0 ~ pat {
-      m = split(needed, req, /[[:space:]]+/)
-      for (i = 1; i <= m; i++) {
-        if ($0 !~ ("(^|[[:space:]])" req[i] "([[:space:]]|$)")) {
-          $0 = $0 " " req[i]
-        }
-      }
-    }
-    { print }
-  ' "${file}" > "${file}.new" && mv "${file}.new" "${file}"
+  [[ "$(dpkg --print-architecture 2>/dev/null || true)" == "amd64" ]] || \
+    die "the NVIDIA runfile installer currently supports amd64 only"
 }
 
-# Prints, for each matching line in $file, how it would change if the required
-# components were added (used by --dry-run; reads nothing, writes nothing).
-preview_components() {
-  local file="$1" line_pattern="$2"
-  awk -v needed="${REQUIRED_COMPONENTS}" -v pat="${line_pattern}" '
-    $0 ~ pat {
-      orig = $0
-      m = split(needed, req, /[[:space:]]+/)
-      for (i = 1; i <= m; i++) {
-        if ($0 !~ ("(^|[[:space:]])" req[i] "([[:space:]]|$)")) {
-          $0 = $0 " " req[i]
-        }
-      }
-      if ($0 != orig) {
-        printf "    %s\n    -> %s\n", orig, $0
-      }
-    }
-  ' "${file}"
-}
-
-# --dry-run: show the plan (source edits + package set) without touching the
-# system. apt resolves packages against a temporary copy of the sources, so
-# /etc/apt and /var/lib/apt are never modified.
-dry_run() {
-  log "Dry run — nothing will be installed or modified."
-
-  echo
-  echo "Apt source edits that would be made (enabling contrib/non-free/non-free-firmware):"
-  local found=0 f out
-  for f in /etc/apt/sources.list.d/*.sources; do
-    [[ -e "${f}" ]] || continue
-    out="$(preview_components "${f}" '^[[:space:]]*Components:')"
-    if [[ -n "${out}" ]]; then
-      printf '  %s\n%s\n' "${f}" "${out}"
-      found=1
-    fi
-  done
-  if [[ -f /etc/apt/sources.list ]] && grep -Eq '^[[:space:]]*Components:' /etc/apt/sources.list; then
-    out="$(preview_components /etc/apt/sources.list '^[[:space:]]*Components:')"
-    if [[ -n "${out}" ]]; then
-      printf '  %s\n%s\n' "/etc/apt/sources.list" "${out}"
-      found=1
-    fi
-  fi
-  for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do
-    [[ -e "${f}" ]] || continue
-    out="$(preview_components "${f}" '^[[:space:]]*(deb|deb-src)[[:space:]]')"
-    if [[ -n "${out}" ]]; then
-      printf '  %s\n%s\n' "${f}" "${out}"
-      found=1
-    fi
-  done
-  if [[ ${found} -eq 0 ]]; then
-    echo "  (none needed — contrib/non-free/non-free-firmware are already enabled)"
+has_p4() {
+  if command -v lspci >/dev/null 2>&1; then
+    lspci -d 10de:1bb3 2>/dev/null | grep -q .
+    return
   fi
 
-  # Temporary copy of the sources with the edits applied, so apt can resolve
-  # the packages without touching /etc/apt or /var/lib/apt.
-  DRY_TMPDIR="$(mktemp -d)"
-  trap 'rm -rf "${DRY_TMPDIR}"' EXIT
-  mkdir -p "${DRY_TMPDIR}/parts" "${DRY_TMPDIR}/lists"
-  : > "${DRY_TMPDIR}/sources.list"
-  [[ -f /etc/apt/sources.list ]] && cp /etc/apt/sources.list "${DRY_TMPDIR}/sources.list"
-  [[ -d /etc/apt/sources.list.d ]] && cp /etc/apt/sources.list.d/* "${DRY_TMPDIR}/parts/" 2>/dev/null || true
-
-  add_missing_components "${DRY_TMPDIR}/sources.list" '^[[:space:]]*Components:'
-  add_missing_components "${DRY_TMPDIR}/sources.list" '^[[:space:]]*(deb|deb-src)[[:space:]]'
-  for f in "${DRY_TMPDIR}"/parts/*; do
-    [[ -e "${f}" ]] || continue
-    add_missing_components "${f}" '^[[:space:]]*Components:'
-    add_missing_components "${f}" '^[[:space:]]*(deb|deb-src)[[:space:]]'
+  local device
+  for device in /sys/bus/pci/devices/*/; do
+    [[ -r "${device}vendor" && -r "${device}device" ]] || continue
+    if [[ "$(<"${device}vendor")" == "0x10de" && "$(<"${device}device")" == "0x1bb3" ]]; then
+      return 0
+    fi
   done
-
-  local aptopts=(
-    -o "Dir::Etc::sourcelist=${DRY_TMPDIR}/sources.list"
-    -o "Dir::Etc::sourceparts=${DRY_TMPDIR}/parts"
-    -o "Dir::State::lists=${DRY_TMPDIR}/lists"
-  )
-
-  echo
-  log "Refreshing package lists (temporary location only)"
-  apt-get update "${aptopts[@]}" || die "apt-get update failed (see output above)"
-
-  echo
-  log "Simulating install of the driver/CUDA packages:"
-  DEBIAN_FRONTEND=noninteractive apt-get install --simulate -y "${aptopts[@]}" \
-    linux-headers-"$(uname -r)" \
-    linux-headers-amd64 \
-    build-essential \
-    dkms \
-    nvidia-driver \
-    nvidia-smi \
-    nvidia-cuda-toolkit \
-    nvidia-persistenced
-
-  echo
-  log "Dry run complete — the system was not modified."
+  return 1
 }
 
-if [[ $DRY_RUN -eq 1 ]]; then
-  dry_run
+check_p4() {
+  info "Checking for NVIDIA Tesla P4 (PCI ID 10de:1bb3)"
+  has_p4 || die "Tesla P4 not detected"
+  log "Tesla P4 detected"
+}
+
+show_current_driver() {
+  if ! command -v nvidia-smi >/dev/null 2>&1; then
+    info "nvidia-smi is not installed; no active NVIDIA driver to report"
+    return 0
+  fi
+
+  local current
+  if current="$(nvidia-smi --query-gpu=name,driver_version,compute_cap \
+      --format=csv,noheader 2>/dev/null)" && [[ -n "${current}" ]]; then
+    info "Current GPU / driver / compute capability:"
+    printf '  %s\n' "${current}"
+  else
+    warn "nvidia-smi is installed, but the NVIDIA driver is not currently responding"
+  fi
+}
+
+show_plan() {
+  echo
+  info "R${DRIVER_BRANCH} is the newest NVIDIA branch that officially supports the Tesla P4."
+  info "NVIDIA currently lists ${LATEST_COMPATIBLE_RELEASE} as the latest R${DRIVER_BRANCH} release."
+  info "The planned proprietary, headless installer is:"
+  printf '  %s\n' \
+    "${DRIVER_RUNFILE}" \
+    "--silent --dkms --no-opengl-files"
+  info "Download: ${DRIVER_URL}"
+  warn "NVIDIA validates this runfile on Debian 12, not Debian 13; success on trixie is empirical."
+  warn "This is an upgrade test, not an isolated container test: it changes the host driver."
+}
+
+prepare_nouveau() {
+  if ! lsmod | awk '$1 == "nouveau" { found = 1 } END { exit !found }'; then
+    return 0
+  fi
+
+  warn "The Nouveau kernel driver is loaded and conflicts with NVIDIA's driver."
+  log "Writing the Nouveau blacklist for the next boot"
+  cat > /etc/modprobe.d/nvidia-installer-disable-nouveau.conf <<'EOF'
+# Managed by install.sh for the NVIDIA Tesla P4 driver.
+blacklist nouveau
+options nouveau modeset=0
+EOF
+
+  log "Rebuilding the initramfs"
+  update-initramfs -u
+  die "Nouveau has been disabled for the next boot. Reboot, then re-run: sudo $0"
+}
+
+check_prerequisites() {
+  local command_name
+  for command_name in curl dkms gcc make; do
+    command -v "${command_name}" >/dev/null 2>&1 || \
+      die "${command_name} is required by the NVIDIA runfile installer"
+  done
+
+  [[ -e "/lib/modules/$(uname -r)/build" ]] || \
+    die "kernel headers for $(uname -r) are required; install linux-headers-$(uname -r) first"
+
+  if command -v mokutil >/dev/null 2>&1 && \
+      mokutil --sb-state 2>/dev/null | grep -qi 'enabled'; then
+    warn "Secure Boot is enabled; the runfile may need a trusted module-signing key before the driver can load."
+  fi
+}
+
+verify_active() {
+  local driver_version gpu_info
+
+  command -v nvidia-smi >/dev/null 2>&1 || die "nvidia-smi is not installed"
+  driver_version="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader,nounits 2>/dev/null \
+    | head -n 1 | tr -d '[:space:]')" || true
+  [[ "${driver_version}" == ${DRIVER_BRANCH}.* ]] || \
+    die "active NVIDIA driver is ${driver_version:-unavailable}, not R${DRIVER_BRANCH}"
+
+  gpu_info="$(nvidia-smi --query-gpu=name,driver_version,compute_cap \
+    --format=csv,noheader 2>/dev/null)" || \
+    die "nvidia-smi could not query the GPU"
+  printf '%s\n' "${gpu_info}"
+  grep -qi "Tesla P4" <<<"${gpu_info}" || die "active GPU is not a Tesla P4"
+  log "Tesla P4 is operating with NVIDIA driver ${driver_version}"
+
+  if [[ -x "${SCRIPT_DIR}/verify.sh" ]] && command -v nvcc >/dev/null 2>&1 \
+      && systemctl list-unit-files nvidia-persistenced.service >/dev/null 2>&1; then
+    log "Running the existing CUDA verification (Docker check skipped)"
+    bash "${SCRIPT_DIR}/verify.sh" --skip-docker
+  else
+    info "Driver verification passed; full CUDA/persistence verification was skipped"
+    info "Install the CUDA toolkit and nvidia-persistenced separately if that test is required"
+  fi
+}
+
+if [[ "${MODE}" == "verify" ]]; then
+  check_platform
+  check_p4
+  verify_active
   exit 0
 fi
 
-# Snapshot the original apt sources so uninstall.sh can restore them exactly.
-# Created only on the first run; re-running install.sh keeps the true original.
-BACKUP_DIR="/var/backups/tesla-p4-install"
-BACKUP_TAR="${BACKUP_DIR}/apt-sources.orig.tar"
-if [[ ! -f "${BACKUP_TAR}" ]]; then
-  mkdir -p "${BACKUP_DIR}"
-  snapshot_paths=()
-  [[ -f /etc/apt/sources.list ]] && snapshot_paths+=(sources.list)
-  [[ -d /etc/apt/sources.list.d ]] && snapshot_paths+=(sources.list.d)
-  if (( ${#snapshot_paths[@]} > 0 )); then
-    tar -C /etc/apt -cf "${BACKUP_TAR}" "${snapshot_paths[@]}"
-    log "Original apt sources saved to ${BACKUP_TAR}"
-  fi
+check_platform
+check_p4
+show_current_driver
+
+if [[ "${MODE}" == "dry-run" ]]; then
+  show_plan
+  echo
+  info "No files, package lists, or packages were changed."
+  exit 0
 fi
 
-log "Enabling contrib / non-free / non-free-firmware apt components"
-
-# deb822 format (the Debian 13 default)
-for f in /etc/apt/sources.list.d/*.sources; do
-  [[ -e "${f}" ]] || continue
-  add_missing_components "${f}" '^[[:space:]]*Components:'
-done
-if [[ -f /etc/apt/sources.list ]] && grep -Eq '^[[:space:]]*Components:' /etc/apt/sources.list; then
-  add_missing_components /etc/apt/sources.list '^[[:space:]]*Components:'
+if [[ "${MODE}" == "check" ]]; then
+  echo
+  info "The exact NVIDIA runfile target is ${LATEST_COMPATIBLE_RELEASE}."
+  info "Use --install to download, integrity-check, and install it."
+  exit 0
 fi
 
-# classic one-line format (legacy / user-added files)
-for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do
-  [[ -e "${f}" ]] || continue
-  add_missing_components "${f}" '^[[:space:]]*(deb|deb-src)[[:space:]]'
-done
+[[ ${EUID} -eq 0 ]] || die "--install must run as root (try: sudo $0 --install)"
 
-# ---------------------------------------------------------------------------
-# Install the driver, CUDA toolkit, and persistence daemon
-# ---------------------------------------------------------------------------
-log "Updating package lists"
-apt-get update
-
-if [[ $DRY_RUN -eq 1 || $FORCE -eq 1 ]]; then
-  warn "skipping the kernel-headers check (--dry-run or --force)"
-elif [[ -e "/lib/modules/$(uname -r)/build" ]]; then
-  log "Kernel headers for $(uname -r) are already installed"
-elif ! apt-get install --simulate -y "linux-headers-$(uname -r)" >/dev/null 2>&1; then
-  die "cannot install linux-headers-$(uname -r): the running kernel's headers are not in the repository. Run 'apt full-upgrade' and reboot, then re-run this script."
+show_plan
+echo
+if [[ ${ASSUME_YES} -eq 0 ]]; then
+  read -r -p "Install NVIDIA R${DRIVER_BRANCH} ${LATEST_COMPATIBLE_RELEASE} on this host? [y/N] " answer || die "aborted (no input)"
+  [[ "${answer}" =~ ^[Yy]$ ]] || die "aborted"
 fi
 
-log "Installing NVIDIA driver, CUDA toolkit, and persistence daemon"
-DEBIAN_FRONTEND=noninteractive apt-get install -y \
-  linux-headers-"$(uname -r)" \
-  linux-headers-amd64 \
-  build-essential \
-  dkms \
-  nvidia-driver \
-  nvidia-smi \
-  nvidia-cuda-toolkit \
-  nvidia-persistenced
+check_prerequisites
+prepare_nouveau
 
-# ---------------------------------------------------------------------------
-# Persistence mode
-#
-# nvidia-persistenced keeps the driver loaded and the GPU initialized between
-# jobs, which avoids the latency/state issues common with datacenter GPUs.
-# ---------------------------------------------------------------------------
-log "Enabling and starting nvidia-persistenced"
-systemctl enable --now nvidia-persistenced
+workdir="$(mktemp -d)"
+trap 'rm -rf "${workdir}"' EXIT
+runfile="${workdir}/${DRIVER_RUNFILE}"
 
-# ---------------------------------------------------------------------------
-# Load the module and verify
-# ---------------------------------------------------------------------------
-log "Loading the NVIDIA kernel module"
-if ! modprobe nvidia 2>/dev/null; then
-  warn "could not load the nvidia module right now; a reboot is usually required"
-fi
+log "Downloading NVIDIA's exact ${LATEST_COMPATIBLE_RELEASE} runfile"
+curl -fL --retry 3 -o "${runfile}" "${DRIVER_URL}"
 
-if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
-  log "GPU detected:"
-  nvidia-smi -L
-else
-  warn "nvidia-smi did not report a GPU yet; reboot, then run: nvidia-smi"
-fi
+log "Checking runfile integrity"
+sh "${runfile}" --check
+
+log "Installing the proprietary R${DRIVER_BRANCH} headless driver with DKMS"
+sh "${runfile}" --silent --dkms --no-opengl-files
 
 echo
-log "Done. Next steps:"
+log "R${DRIVER_BRANCH} ${LATEST_COMPATIBLE_RELEASE} installer completed."
+log "A reboot is required before testing the new kernel module."
 printf '  %s\n' \
-  "1. Reboot (recommended): systemctl reboot" \
-  "2. Verify: nvidia-smi  and  nvcc --version" \
-  "3. For GPU access inside Docker: sudo ./install-container-toolkit.sh"
+  "1. Reboot the host" \
+  "2. Run: sudo $0 --verify" \
+  "3. To remove this runfile installation later: sudo nvidia-uninstall"
