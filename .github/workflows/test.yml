@@ -1,0 +1,33 @@
+name: Test
+
+# Runs ShellCheck and a bash syntax check on every push and pull request,
+# so script changes are checked without a Tesla or a P4.
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  shell:
+    name: Shell checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Check out the repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Lint the scripts with ShellCheck
+        run: shellcheck install.sh uninstall.sh verify.sh install-container-toolkit.sh
+
+      - name: Check bash syntax
+        run: |
+          for script in install.sh uninstall.sh verify.sh install-container-toolkit.sh; do
+            bash -n "$script"
+          done
